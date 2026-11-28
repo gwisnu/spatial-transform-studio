@@ -38,7 +38,7 @@ export interface SpatialLayer {
   id: string;
   name: string;
   originalFileName: string;
-  format: 'geojson' | 'shapefile' | 'dxf' | 'kml' | 'csv';
+  format: 'geojson' | 'shapefile' | 'dxf' | 'kml' | 'csv' | 'str';
   sourceCRS: CRS;
   geojson: GeoJSON.FeatureCollection;
   featureCount: number;
@@ -63,4 +63,4 @@ export interface InspectionFeature {
   lngLat?: [number, number];
 }
 
-export type BasemapStyle = 'satellite' | 'streets' | 'dark' | 'topo';
+export type BasemapStyle = 'satellite' | 'streets' | 'ortho' | 'topo';

@@ -15,7 +15,8 @@ import {
   ArrowRight,
   FileSpreadsheet,
   Table,
-  MapPin
+  MapPin,
+  Route
 } from 'lucide-react';
 import {
   parseGeoJSON,
@@ -25,7 +26,12 @@ import {
   extractRawFeaturesFromFile,
   inspectCSV,
   parseCSV,
-  CSVInspection
+  CSVInspection,
+  inspectSurpacSTR,
+  parseSurpacSTR,
+  STRInspection,
+  STRGeometryMode,
+  STRCoordOrder
 } from '../utils/parsers';
 import { guessCoordinateSystem, CRSGuessResult } from '../utils/coordinateTransform';
 
@@ -55,8 +61,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   onAddLayers,
   onAddLayer,
 }) => {
-  // Ingest mode tab: Vector vs CSV
-  const [ingestMode, setIngestMode] = useState<'vector' | 'csv'>('vector');
+  // Ingest mode tab: Vector vs Surpac STR vs CSV
+  const [ingestMode, setIngestMode] = useState<'vector' | 'str' | 'csv'>('vector');
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedCRS, setSelectedCRS] = useState<CRS>('EPSG:4326');
@@ -74,6 +80,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [csvInspection, setCsvInspection] = useState<CSVInspection | null>(null);
   const [csvXCol, setCsvXCol] = useState<string>('');
   const [csvYCol, setCsvYCol] = useState<string>('');
+
+  // Surpac STR-specific inspection & configuration state
+  const [strText, setStrText] = useState<string>('');
+  const [strInspection, setStrInspection] = useState<STRInspection | null>(null);
+  const [strGeometryMode, setStrGeometryMode] = useState<STRGeometryMode>('auto');
+  const [strDataStartRow, setStrDataStartRow] = useState<number>(3);
+  const [strCoordOrder, setStrCoordOrder] = useState<STRCoordOrder>('YXZ');
+  const [separateSTR, setSeparateSTR] = useState<boolean>(true);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -101,11 +115,44 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
   };
 
+  // Handle Surpac STR file inspection
+  const analyzeSTRContent = (
+    text: string,
+    startRow: number = strDataStartRow,
+    coordOrder: STRCoordOrder = strCoordOrder
+  ) => {
+    const inspection = inspectSurpacSTR(text, {
+      dataStartRow: startRow,
+      coordOrder,
+    });
+    setStrText(text);
+    setStrInspection(inspection);
+
+    if (inspection.sampleCoordinates.length > 0) {
+      const sampleFeatures: GeoJSON.Feature[] = inspection.sampleCoordinates.map((coord, i) => ({
+        type: 'Feature',
+        id: `str_sample_${i}`,
+        properties: {},
+        geometry: { type: 'Point', coordinates: coord },
+      }));
+      const guess = guessCoordinateSystem(sampleFeatures, selectedCRS);
+      setCrsGuess(guess);
+      if (!userManuallySelectedCRS) {
+        setSelectedCRS(guess.guessedCRS);
+      }
+    } else {
+      setCrsGuess(null);
+    }
+  };
+
   // Analyze file whenever selectedFile changes
   useEffect(() => {
     if (!selectedFile) {
       setCrsGuess(null);
       setCsvInspection(null);
+      setStrInspection(null);
+      setCsvText('');
+      setStrText('');
       return;
     }
 
@@ -114,6 +161,21 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     setErrorMsg(null);
 
     const ext = selectedFile.name.split('.').pop()?.toLowerCase();
+
+    if (ext === 'str' || ingestMode === 'str') {
+      if (ext === 'str') {
+        setIngestMode('str');
+      }
+      selectedFile.text().then((text) => {
+        if (!isMounted) return;
+        analyzeSTRContent(text, strDataStartRow, strCoordOrder);
+        setIsAnalyzing(false);
+      }).catch((err) => {
+        console.warn('Failed to read STR text:', err);
+        setIsAnalyzing(false);
+      });
+      return;
+    }
 
     if (ext === 'csv' || ext === 'tsv' || ext === 'txt') {
       setIngestMode('csv');
@@ -196,6 +258,21 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
   };
 
+  const handleStrStartRowChange = (rowNum: number) => {
+    const clamped = Math.max(1, Math.min(20, isNaN(rowNum) ? 3 : rowNum));
+    setStrDataStartRow(clamped);
+    if (strText) {
+      analyzeSTRContent(strText, clamped, strCoordOrder);
+    }
+  };
+
+  const handleStrCoordOrderChange = (order: STRCoordOrder) => {
+    setStrCoordOrder(order);
+    if (strText) {
+      analyzeSTRContent(strText, strDataStartRow, order);
+    }
+  };
+
   const handleSelectCRS = (crs: CRS) => {
     setSelectedCRS(crs);
     setUserManuallySelectedCRS(true);
@@ -221,7 +298,30 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
       let colorIndex = Math.floor(Math.random() * LAYER_PALETTE.length);
 
-      if (ingestMode === 'csv' || ext === 'csv' || ext === 'tsv' || ext === 'txt') {
+      if (ingestMode === 'str' || ext === 'str') {
+        const text = strText || await selectedFile.text();
+        const parsedOutputs = await parseSurpacSTR(text, fileName, {
+          sourceCRS: selectedCRS,
+          geometryMode: strGeometryMode,
+          separateByGeometryType: separateSTR,
+          dataStartRow: strDataStartRow,
+          coordOrder: strCoordOrder,
+        });
+
+        parsedOutputs.forEach((output, idx) => {
+          const color = LAYER_PALETTE[(colorIndex + idx) % LAYER_PALETTE.length];
+          generatedLayers.push({
+            id: `layer_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
+            ...output.layerData,
+            color,
+            opacity: output.category === 'polygon' ? 0.45 : 0.9,
+            lineWidth: 2,
+            pointSize: 6,
+            visible: true,
+            createdAt: Date.now() + idx,
+          });
+        });
+      } else if (ingestMode === 'csv' || ext === 'csv' || ext === 'tsv' || ext === 'txt') {
         if (!csvXCol || !csvYCol) {
           throw new Error('Please select both X (Easting/Lon) and Y (Northing/Lat) coordinate columns.');
         }
@@ -319,7 +419,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           createdAt: Date.now(),
         });
       } else {
-        throw new Error(`Unsupported file format (.${ext}). Please upload DXF, GeoJSON, Shapefile (zip), KML, or CSV.`);
+        throw new Error(`Unsupported file format (.${ext}). Please upload DXF, GeoJSON, Shapefile (zip), KML, Surpac STR, or CSV.`);
       }
 
       if (generatedLayers.length === 0) {
@@ -341,7 +441,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   };
 
   const isDxfFile = selectedFile?.name.toLowerCase().endsWith('.dxf');
-  const isCsvFile = ingestMode === 'csv' || selectedFile?.name.toLowerCase().endsWith('.csv') || selectedFile?.name.toLowerCase().endsWith('.tsv') || selectedFile?.name.toLowerCase().endsWith('.txt');
+  const isStrFile = ingestMode === 'str' || selectedFile?.name.toLowerCase().endsWith('.str');
+  const isCsvFile = !isStrFile && (ingestMode === 'csv' || selectedFile?.name.toLowerCase().endsWith('.csv') || selectedFile?.name.toLowerCase().endsWith('.tsv') || selectedFile?.name.toLowerCase().endsWith('.txt'));
 
   const modalContent = (
     <div
@@ -349,7 +450,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="relative bg-slate-900 border border-slate-700/90 rounded-2xl w-full max-w-xl shadow-2xl overflow-hidden flex flex-col my-auto max-h-[92vh]"
+        className="relative bg-slate-900 border border-slate-700/90 rounded-2xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col my-auto max-h-[92vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
@@ -360,7 +461,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">Ingest Spatial Dataset</h2>
-              <p className="text-xs text-slate-400">DXF, Shapefile, KML, GeoJSON, or Delimited CSV</p>
+              <p className="text-xs text-slate-400">DXF, Shapefile, KML, GeoJSON, GEOVIA Surpac STR, or Delimited CSV</p>
             </div>
           </div>
           <button
@@ -371,44 +472,76 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           </button>
         </div>
 
-        {/* Ingest Format Mode Switcher */}
+        {/* Ingest Format Mode Switcher (3 Tabs: Vector GIS/CAD, Surpac STR, Delimited CSV) */}
         <div className="flex border-b border-slate-800 text-xs font-medium bg-slate-950/20 shrink-0">
           <button
             type="button"
             onClick={() => {
               setIngestMode('vector');
-              if (selectedFile && (selectedFile.name.endsWith('.csv') || selectedFile.name.endsWith('.tsv') || selectedFile.name.endsWith('.txt'))) {
+              if (
+                selectedFile &&
+                (selectedFile.name.toLowerCase().endsWith('.csv') ||
+                  selectedFile.name.toLowerCase().endsWith('.tsv') ||
+                  selectedFile.name.toLowerCase().endsWith('.txt') ||
+                  selectedFile.name.toLowerCase().endsWith('.str'))
+              ) {
                 setSelectedFile(null);
                 setCrsGuess(null);
               }
             }}
-            className={`flex-1 py-3 flex items-center justify-center gap-2 border-b-2 transition-colors ${
+            className={`flex-1 py-3 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
               ingestMode === 'vector'
                 ? 'border-emerald-400 text-emerald-400 bg-slate-800/40 font-semibold'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <Layers className="w-3.5 h-3.5" />
-            <span>Vector GIS / CAD (DXF, SHP, KML, GeoJSON)</span>
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Vector GIS / CAD</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setIngestMode('str');
+              if (selectedFile && !selectedFile.name.toLowerCase().endsWith('.str')) {
+                setSelectedFile(null);
+                setCrsGuess(null);
+              }
+            }}
+            className={`flex-1 py-3 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              ingestMode === 'str'
+                ? 'border-emerald-400 text-emerald-400 bg-slate-800/40 font-semibold'
+                : 'border-transparent text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Route className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Surpac STR (.str)</span>
           </button>
 
           <button
             type="button"
             onClick={() => {
               setIngestMode('csv');
-              if (selectedFile && !(selectedFile.name.endsWith('.csv') || selectedFile.name.endsWith('.tsv') || selectedFile.name.endsWith('.txt'))) {
+              if (
+                selectedFile &&
+                !(
+                  selectedFile.name.toLowerCase().endsWith('.csv') ||
+                  selectedFile.name.toLowerCase().endsWith('.tsv') ||
+                  selectedFile.name.toLowerCase().endsWith('.txt')
+                )
+              ) {
                 setSelectedFile(null);
                 setCrsGuess(null);
               }
             }}
-            className={`flex-1 py-3 flex items-center justify-center gap-2 border-b-2 transition-colors ${
+            className={`flex-1 py-3 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
               ingestMode === 'csv'
                 ? 'border-emerald-400 text-emerald-400 bg-slate-800/40 font-semibold'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>Delimited Coordinates (CSV / TSV)</span>
+            <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Delimited CSV / TSV</span>
           </button>
         </div>
 
@@ -437,6 +570,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               accept={
                 ingestMode === 'csv'
                   ? '.csv,.tsv,.txt'
+                  : ingestMode === 'str'
+                  ? '.str,.STR'
                   : '.dxf,.geojson,.json,.kml,.kmz,.zip,.shp'
               }
               onChange={handleFileChange}
@@ -445,13 +580,15 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
             {selectedFile ? (
               <div className="flex items-center justify-center gap-3">
-                {isCsvFile ? (
+                {isStrFile ? (
+                  <Route className="w-8 h-8 text-emerald-400 shrink-0" />
+                ) : isCsvFile ? (
                   <FileSpreadsheet className="w-8 h-8 text-emerald-400 shrink-0" />
                 ) : (
                   <FileText className="w-8 h-8 text-emerald-400 shrink-0" />
                 )}
                 <div className="text-left">
-                  <p className="text-xs font-semibold text-slate-200 font-mono truncate max-w-[280px]">
+                  <p className="text-xs font-semibold text-slate-200 font-mono truncate max-w-[320px]">
                     {selectedFile.name}
                   </p>
                   <p className="text-[11px] text-slate-500 font-mono">
@@ -466,13 +603,202 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   <span className="font-semibold text-emerald-400">Click to upload</span> or drag and drop
                 </div>
                 <div className="text-[11px] text-slate-500 font-mono">
-                  {ingestMode === 'csv'
+                  {ingestMode === 'str'
+                    ? 'GEOVIA Surpac String file (.STR) — Row 3+: string#, Y, X, Z, D1, D2...'
+                    : ingestMode === 'csv'
                     ? 'Supported: .CSV, .TSV, .TXT'
                     : 'Supported: .DXF, .GEOJSON, .SHP/.ZIP, .KML/.KMZ'}
                 </div>
               </div>
             )}
           </div>
+
+          {/* Surpac STR Specific Configuration & Preview */}
+          {isStrFile && selectedFile && strInspection && (
+            <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-200 border-b border-slate-800 pb-2">
+                <span className="flex items-center gap-1.5 text-emerald-400">
+                  <Route className="w-4 h-4" />
+                  <span>GEOVIA Surpac STR Configuration</span>
+                </span>
+                <span className="text-[10px] text-slate-400 font-mono">
+                  {strInspection.totalVertices} pts · {strInspection.totalSegments} segments · {strInspection.uniqueStrings.length} string#
+                </span>
+              </div>
+
+              {/* Header Info & Detected Geometry Summary */}
+              <div className="grid grid-cols-3 gap-2 text-center font-mono text-[11px]">
+                <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800">
+                  <div className="text-emerald-400 font-bold text-xs">{strInspection.detectedCounts.polygons}</div>
+                  <div className="text-[10px] text-slate-400">Closed Polygons</div>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800">
+                  <div className="text-cyan-400 font-bold text-xs">{strInspection.detectedCounts.polylines}</div>
+                  <div className="text-[10px] text-slate-400">Open Polylines</div>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800">
+                  <div className="text-amber-400 font-bold text-xs">{strInspection.detectedCounts.points}</div>
+                  <div className="text-[10px] text-slate-400">Single Points</div>
+                </div>
+              </div>
+
+              {strInspection.headerLine1 && (
+                <div className="text-[10px] font-mono text-slate-400 bg-slate-900/60 border border-slate-800/80 rounded-lg px-2.5 py-1.5 truncate">
+                  <span className="text-slate-500">Header (Row 1): </span>
+                  <span className="text-slate-300">{strInspection.headerLine1}</span>
+                </div>
+              )}
+
+              {/* 1. Geometry Interpretation Mode */}
+              <div>
+                <label className="text-xs text-slate-300 block mb-1.5 font-medium">
+                  Geometry Interpretation:
+                </label>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto-Detect', desc: 'Pt / Line / Poly' },
+                      { id: 'point', label: 'Points', desc: 'All vertices' },
+                      { id: 'polyline', label: 'Polylines', desc: 'LineStrings' },
+                      { id: 'polygon', label: 'Polygons', desc: 'Close rings' },
+                    ] as { id: STRGeometryMode; label: string; desc: string }[]
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setStrGeometryMode(mode.id)}
+                      className={`py-1.5 px-2 rounded-lg border transition-colors text-center ${
+                        strGeometryMode === mode.id
+                          ? 'bg-emerald-950/60 border-emerald-500 text-emerald-200'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{mode.label}</div>
+                      <div className="text-[10px] opacity-75 font-mono">{mode.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 2. Data Start Row & Coordinate Column Order */}
+              <div className="grid grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label className="text-xs text-slate-300 block mb-1.5 font-medium">
+                    Data Start Row (Standard = 3)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={strDataStartRow}
+                    onChange={(e) => handleStrStartRowChange(parseInt(e.target.value, 10))}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs text-slate-300 block mb-1.5 font-medium">
+                    Coordinate Column Order
+                  </label>
+                  <select
+                    value={strCoordOrder}
+                    onChange={(e) => handleStrCoordOrderChange(e.target.value as STRCoordOrder)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="YXZ">string#, Y (North), X (East), Z [Surpac Std]</option>
+                    <option value="XYZ">string#, X (East), Y (North), Z [Swapped]</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* 3. Separate Layers by Geometry Type Checkbox */}
+              {strGeometryMode === 'auto' &&
+                [
+                  strInspection.detectedCounts.polygons > 0,
+                  strInspection.detectedCounts.polylines > 0,
+                  strInspection.detectedCounts.points > 0,
+                ].filter(Boolean).length > 1 && (
+                  <label className="flex items-start gap-2.5 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={separateSTR}
+                      onChange={(e) => setSeparateSTR(e.target.checked)}
+                      className="mt-0.5 rounded text-emerald-500 focus:ring-emerald-500 bg-slate-900 border-slate-700"
+                    />
+                    <div className="flex-1">
+                      <div className="text-xs font-semibold text-slate-200">
+                        Automatically separate layers by geometry type
+                      </div>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Creates distinct layers for Polygons, Polylines, and Points found in this STR file.
+                      </p>
+                    </div>
+                  </label>
+                )}
+
+              {/* 4. STR Data Preview Table */}
+              {strInspection.previewRows.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+                    <span className="flex items-center gap-1">
+                      <Table className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Data Records Preview (starting Row {strDataStartRow}):</span>
+                    </span>
+                    <span className="text-[10px] text-emerald-400">
+                      {strInspection.maxDescFields > 0
+                        ? `D1–D${strInspection.maxDescFields} descriptors`
+                        : 'No D-fields'}
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-900/60 max-h-36">
+                    <table className="w-full text-left text-[11px] font-mono border-collapse">
+                      <thead className="bg-slate-950/90 sticky top-0 border-b border-slate-800 text-slate-400">
+                        <tr>
+                          <th className="py-1.5 px-2 whitespace-nowrap text-slate-500">Row</th>
+                          <th className="py-1.5 px-2 whitespace-nowrap">String#</th>
+                          <th className="py-1.5 px-2 whitespace-nowrap text-cyan-400 bg-cyan-950/30 font-bold">
+                            Y (Northing)
+                          </th>
+                          <th className="py-1.5 px-2 whitespace-nowrap text-amber-400 bg-amber-950/30 font-bold">
+                            X (Easting)
+                          </th>
+                          <th className="py-1.5 px-2 whitespace-nowrap text-emerald-400">Z (Elev)</th>
+                          {Array.from({ length: Math.min(strInspection.maxDescFields, 4) }, (_, idx) => (
+                            <th key={idx} className="py-1.5 px-2 whitespace-nowrap">
+                              D{idx + 1}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                        {strInspection.previewRows.map((row, rIdx) => (
+                          <tr key={rIdx} className="hover:bg-slate-800/30">
+                            <td className="py-1 px-2 text-slate-500 whitespace-nowrap">{row.lineNumber}</td>
+                            <td className="py-1 px-2 font-semibold text-slate-200 whitespace-nowrap">
+                              {row.stringNo}
+                            </td>
+                            <td className="py-1 px-2 text-cyan-300 font-semibold bg-cyan-950/10 whitespace-nowrap">
+                              {row.y}
+                            </td>
+                            <td className="py-1 px-2 text-amber-300 font-semibold bg-amber-950/10 whitespace-nowrap">
+                              {row.x}
+                            </td>
+                            <td className="py-1 px-2 text-emerald-300 whitespace-nowrap">{row.z}</td>
+                            {Array.from({ length: Math.min(strInspection.maxDescFields, 4) }, (_, idx) => (
+                              <td key={idx} className="py-1 px-2 whitespace-nowrap max-w-[120px] truncate">
+                                {row.descriptions[idx] ?? ''}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* CSV Specific Configuration: Column Separator & X/Y Point Geometry Selection */}
           {isCsvFile && selectedFile && csvInspection && (
@@ -751,7 +1077,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         {/* Modal Footer */}
         <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-slate-800 bg-slate-950/60 shrink-0">
           <span className="text-[11px] text-slate-500 font-mono">
-            {isCsvFile ? 'Point geometry layer' : 'Vector layer(s)'}
+            {isStrFile
+              ? `Surpac STR (${strGeometryMode} mode)`
+              : isCsvFile
+              ? 'Point geometry layer'
+              : 'Vector layer(s)'}
           </span>
           <div className="flex items-center gap-2.5">
             <button

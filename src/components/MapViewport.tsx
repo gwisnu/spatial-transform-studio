@@ -37,26 +37,12 @@ const BASEMAP_STYLES: Record<BasemapStyle, any> = {
         tileSize: 256,
         attribution: 'Google Satellite',
       },
-      'carto-labels': {
-        type: 'raster',
-        tiles: [
-          'https://basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}@2x.png',
-        ],
-        tileSize: 256,
-      },
     },
     layers: [
       {
         id: 'esri-satellite-layer',
         type: 'raster',
         source: 'esri-satellite',
-        minzoom: 0,
-        maxzoom: 20,
-      },
-      {
-        id: 'carto-labels-layer',
-        type: 'raster',
-        source: 'carto-labels',
         minzoom: 0,
         maxzoom: 20,
       },

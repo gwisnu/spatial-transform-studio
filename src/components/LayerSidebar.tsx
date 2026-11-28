@@ -207,7 +207,7 @@ export const LayerSidebar: React.FC<LayerSidebarProps> = ({
             className="w-full py-2.5 px-3 border border-dashed border-emerald-500/40 hover:border-emerald-400 bg-emerald-500/5 hover:bg-emerald-500/10 rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-emerald-400 transition-all shadow-sm"
           >
             <Plus className="w-4 h-4" />
-            <span>Upload DXF / SHP / KML / GeoJSON / CSV</span>
+            <span>Upload DXF / SHP / KML / GeoJSON / STR / CSV</span>
           </button>
 
           {/* Layer List */}

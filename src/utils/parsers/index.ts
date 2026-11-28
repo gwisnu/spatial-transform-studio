@@ -544,6 +544,21 @@ export async function extractRawFeaturesFromFile(file: File): Promise<GeoJSON.Fe
       }));
     }
     return [];
+  } else if (ext === 'str') {
+    const text = await file.text();
+    const inspection = inspectSurpacSTR(text);
+    if (inspection.sampleCoordinates.length > 0) {
+      return inspection.sampleCoordinates.map((coord, idx) => ({
+        type: 'Feature',
+        id: `raw_str_${idx}`,
+        properties: {},
+        geometry: {
+          type: 'Point',
+          coordinates: coord,
+        },
+      }));
+    }
+    return [];
   }
 
   return [];
@@ -783,4 +798,564 @@ export async function parseCSV(
     fields: extractFields(collection.features),
   };
 }
+
+// ============================================================================
+// GEOVIA Surpac String (.str) Parser & Inspector
+// Standard format:
+//   Row 1: Header (location, date, purpose, memo)
+//   Row 2: Axis record (0, 0.000, 0.000, 0.000, 0.000, 0.000, 0.000)
+//   Row 3+: Data records (string#, Y [Northing], X [Easting], Z [Elev], D1, D2, ...)
+//   Terminators: string# == 0 ends a segment; 0, 0, 0, 0, END marks EOF
+// ============================================================================
+
+export type STRGeometryMode = 'auto' | 'point' | 'polyline' | 'polygon';
+export type STRCoordOrder = 'YXZ' | 'XYZ';
+
+export interface STRVertex {
+  stringNo: string;
+  x: number; // Easting / Lon
+  y: number; // Northing / Lat
+  z: number; // Elevation
+  descriptions: string[];
+  lineNumber: number;
+}
+
+export interface STRSegment {
+  stringNo: string;
+  segmentIndex: number;
+  vertices: STRVertex[];
+  isClosed: boolean;
+}
+
+export interface STRInspection {
+  headerLine1: string;
+  headerLine2: string;
+  dataStartRow: number;
+  coordOrder: STRCoordOrder;
+  totalVertices: number;
+  totalSegments: number;
+  uniqueStrings: string[];
+  maxDescFields: number;
+  detectedCounts: {
+    polygons: number;
+    polylines: number;
+    points: number;
+  };
+  previewRows: {
+    lineNumber: number;
+    stringNo: string;
+    y: number;
+    x: number;
+    z: number;
+    descriptions: string[];
+  }[];
+  sampleCoordinates: [number, number][];
+}
+
+function extractSTRSegments(
+  text: string,
+  dataStartRow: number = 3,
+  coordOrder: STRCoordOrder = 'YXZ'
+): {
+  headerLine1: string;
+  headerLine2: string;
+  segments: STRSegment[];
+  allVertices: STRVertex[];
+  maxDescFields: number;
+} {
+  const rawLines = text.split(/\r?\n/);
+  const headerLine1 = rawLines[0]?.trim() || '';
+  const headerLine2 = rawLines[1]?.trim() || '';
+
+  const startIndex = Math.max(0, dataStartRow - 1);
+  const segments: STRSegment[] = [];
+  const allVertices: STRVertex[] = [];
+
+  let currentStringNo: string | null = null;
+  let currentVertices: STRVertex[] = [];
+  let maxDescFields = 0;
+
+  const flushSegment = () => {
+    if (currentStringNo !== null && currentVertices.length > 0) {
+      const first = currentVertices[0];
+      const last = currentVertices[currentVertices.length - 1];
+      const isClosed =
+        currentVertices.length >= 4 &&
+        Math.abs(first.x - last.x) <= 1e-6 &&
+        Math.abs(first.y - last.y) <= 1e-6;
+
+      segments.push({
+        stringNo: currentStringNo,
+        segmentIndex: segments.length + 1,
+        vertices: currentVertices,
+        isClosed,
+      });
+    }
+    currentStringNo = null;
+    currentVertices = [];
+  };
+
+  for (let i = startIndex; i < rawLines.length; i++) {
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) continue;
+
+    const fields = parseDelimitedLine(trimmed, ',');
+    if (fields.length < 3) continue;
+
+    const rawStrNo = fields[0].replace(/^["']|["']$/g, '').trim();
+    const numStrNo = Number(rawStrNo);
+
+    // String# 0 marks segment termination or END of file
+    if (rawStrNo === '0' || (!isNaN(numStrNo) && numStrNo === 0 && rawStrNo !== '')) {
+      flushSegment();
+      const hasEndMarker = fields.slice(4).some((f) => f.trim().toUpperCase() === 'END');
+      if (hasEndMarker) {
+        break;
+      }
+      continue;
+    }
+
+    const c1 = parseFloat(fields[1]);
+    const c2 = parseFloat(fields[2]);
+    const c3 = fields[3] !== undefined && fields[3].trim() !== '' ? parseFloat(fields[3]) : 0;
+
+    if (isNaN(c1) || isNaN(c2)) {
+      continue;
+    }
+
+    const y = coordOrder === 'YXZ' ? c1 : c2;
+    const x = coordOrder === 'YXZ' ? c2 : c1;
+    const z = isNaN(c3) ? 0 : c3;
+
+    // Extract description fields D1, D2, ... ignoring trailing empty comma slot
+    const rawDescs = fields.slice(4).map((d) => d.replace(/^["']|["']$/g, '').trim());
+    let lastNonEmptyIdx = -1;
+    for (let d = rawDescs.length - 1; d >= 0; d--) {
+      if (rawDescs[d] !== '') {
+        lastNonEmptyIdx = d;
+        break;
+      }
+    }
+    const descriptions = lastNonEmptyIdx >= 0 ? rawDescs.slice(0, lastNonEmptyIdx + 1) : [];
+    if (descriptions.length > maxDescFields) {
+      maxDescFields = descriptions.length;
+    }
+
+    // If string# changed without an explicit 0 terminator, start a new segment
+    if (currentStringNo !== null && currentStringNo !== rawStrNo) {
+      flushSegment();
+    }
+
+    const vertex: STRVertex = {
+      stringNo: rawStrNo,
+      x,
+      y,
+      z,
+      descriptions,
+      lineNumber: i + 1,
+    };
+
+    currentStringNo = rawStrNo;
+    currentVertices.push(vertex);
+    allVertices.push(vertex);
+  }
+
+  flushSegment();
+
+  return {
+    headerLine1,
+    headerLine2,
+    segments,
+    allVertices,
+    maxDescFields,
+  };
+}
+
+/**
+ * Inspect GEOVIA Surpac .STR text and return summary metadata, preview rows, and sample coordinates
+ */
+export function inspectSurpacSTR(
+  text: string,
+  options?: {
+    dataStartRow?: number;
+    coordOrder?: STRCoordOrder;
+  }
+): STRInspection {
+  const dataStartRow = options?.dataStartRow ?? 3;
+  const coordOrder = options?.coordOrder ?? 'YXZ';
+
+  const { headerLine1, headerLine2, segments, allVertices, maxDescFields } = extractSTRSegments(
+    text,
+    dataStartRow,
+    coordOrder
+  );
+
+  const uniqueStringsSet = new Set<string>();
+  let polygons = 0;
+  let polylines = 0;
+  let points = 0;
+
+  for (const seg of segments) {
+    uniqueStringsSet.add(seg.stringNo);
+    if (seg.vertices.length === 1) {
+      points++;
+    } else if (seg.isClosed) {
+      polygons++;
+    } else {
+      polylines++;
+    }
+  }
+
+  const previewRows = allVertices.slice(0, 5).map((v) => ({
+    lineNumber: v.lineNumber,
+    stringNo: v.stringNo,
+    y: v.y,
+    x: v.x,
+    z: v.z,
+    descriptions: v.descriptions,
+  }));
+
+  // Sample up to 200 coordinates across the dataset for accurate CRS extent detection
+  const sampleCoordinates: [number, number][] = [];
+  const step = Math.max(1, Math.floor(allVertices.length / 200));
+  for (let i = 0; i < allVertices.length; i += step) {
+    sampleCoordinates.push([allVertices[i].x, allVertices[i].y]);
+  }
+
+  return {
+    headerLine1,
+    headerLine2,
+    dataStartRow,
+    coordOrder,
+    totalVertices: allVertices.length,
+    totalSegments: segments.length,
+    uniqueStrings: Array.from(uniqueStringsSet),
+    maxDescFields,
+    detectedCounts: {
+      polygons,
+      polylines,
+      points,
+    },
+    previewRows,
+    sampleCoordinates,
+  };
+}
+
+function parseMaybeNumber(val: string): string | number {
+  const trimmed = val.trim();
+  if (trimmed === '') return '';
+  const num = Number(trimmed);
+  return !isNaN(num) ? num : trimmed;
+}
+
+/**
+ * Parse GEOVIA Surpac .STR file into SpatialLayer(s) supporting Points, Polylines, and Polygons.
+ * Preserves full vertex precision and Z values without any geometric simplification.
+ */
+export async function parseSurpacSTR(
+  text: string,
+  fileName: string,
+  options: {
+    sourceCRS: CRS;
+    geometryMode?: STRGeometryMode;
+    separateByGeometryType?: boolean;
+    dataStartRow?: number;
+    coordOrder?: STRCoordOrder;
+  }
+): Promise<ParsedLayerOutput[]> {
+  const {
+    sourceCRS,
+    geometryMode = 'auto',
+    separateByGeometryType = true,
+    dataStartRow = 3,
+    coordOrder = 'YXZ',
+  } = options;
+
+  const { segments, maxDescFields } = extractSTRSegments(text, dataStartRow, coordOrder);
+
+  if (segments.length === 0) {
+    throw new Error(
+      `No valid Surpac STR coordinate records were found starting at row ${dataStartRow}. Verify the file format (string#, Y, X, Z, D1...) and data start row.`
+    );
+  }
+
+  const polygonFeatures: GeoJSON.Feature[] = [];
+  const lineFeatures: GeoJSON.Feature[] = [];
+  const pointFeatures: GeoJSON.Feature[] = [];
+
+  const buildDescProps = (vertices: STRVertex[]): Record<string, any> => {
+    const descProps: Record<string, any> = {};
+    for (let d = 0; d < maxDescFields; d++) {
+      let val = '';
+      for (const v of vertices) {
+        if (v.descriptions[d] !== undefined && v.descriptions[d] !== '') {
+          val = v.descriptions[d];
+          break;
+        }
+      }
+      descProps[`D${d + 1}`] = parseMaybeNumber(val);
+    }
+    return descProps;
+  };
+
+  const buildZStats = (vertices: STRVertex[]) => {
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    let sumZ = 0;
+    for (const v of vertices) {
+      if (v.z < minZ) minZ = v.z;
+      if (v.z > maxZ) maxZ = v.z;
+      sumZ += v.z;
+    }
+    const avgZ = vertices.length > 0 ? sumZ / vertices.length : 0;
+    return {
+      z_min: Number(minZ.toFixed(3)),
+      z_max: Number(maxZ.toFixed(3)),
+      z_avg: Number(avgZ.toFixed(3)),
+    };
+  };
+
+  for (const seg of segments) {
+    const stringNoVal = parseMaybeNumber(seg.stringNo);
+
+    if (geometryMode === 'point') {
+      seg.vertices.forEach((v, vIdx) => {
+        const descProps: Record<string, any> = {};
+        for (let d = 0; d < maxDescFields; d++) {
+          descProps[`D${d + 1}`] = parseMaybeNumber(v.descriptions[d] ?? '');
+        }
+        pointFeatures.push({
+          type: 'Feature',
+          id: `str_pt_${seg.segmentIndex}_${vIdx}`,
+          properties: {
+            string_no: stringNoVal,
+            segment_no: seg.segmentIndex,
+            point_index: vIdx + 1,
+            Y_orig: Number(v.y.toFixed(4)),
+            X_orig: Number(v.x.toFixed(4)),
+            Z: Number(v.z.toFixed(3)),
+            ...descProps,
+          },
+          geometry: {
+            type: 'Point',
+            coordinates: [v.x, v.y, v.z],
+          },
+        });
+      });
+      continue;
+    }
+
+    if (geometryMode === 'polygon') {
+      if (seg.vertices.length < 3) continue;
+      const ring = seg.vertices.map((v) => [v.x, v.y, v.z]);
+      const first = ring[0];
+      const last = ring[ring.length - 1];
+      if (Math.abs(first[0] - last[0]) > 1e-6 || Math.abs(first[1] - last[1]) > 1e-6) {
+        ring.push([first[0], first[1], first[2]]);
+      }
+      polygonFeatures.push({
+        type: 'Feature',
+        id: `str_poly_${seg.segmentIndex}`,
+        properties: {
+          string_no: stringNoVal,
+          segment_no: seg.segmentIndex,
+          vertex_count: seg.vertices.length,
+          ...buildZStats(seg.vertices),
+          ...buildDescProps(seg.vertices),
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [ring],
+        },
+      });
+      continue;
+    }
+
+    if (geometryMode === 'polyline') {
+      if (seg.vertices.length < 2) continue;
+      lineFeatures.push({
+        type: 'Feature',
+        id: `str_line_${seg.segmentIndex}`,
+        properties: {
+          string_no: stringNoVal,
+          segment_no: seg.segmentIndex,
+          vertex_count: seg.vertices.length,
+          is_closed: seg.isClosed,
+          ...buildZStats(seg.vertices),
+          ...buildDescProps(seg.vertices),
+        },
+        geometry: {
+          type: 'LineString',
+          coordinates: seg.vertices.map((v) => [v.x, v.y, v.z]),
+        },
+      });
+      continue;
+    }
+
+    // Auto-detect mode:
+    // - 1 vertex => Point
+    // - Closed segment (>= 4 vertices, first == last) => Polygon
+    // - Open segment (>= 2 vertices) => Polyline (LineString)
+    if (seg.vertices.length === 1) {
+      const v = seg.vertices[0];
+      const descProps: Record<string, any> = {};
+      for (let d = 0; d < maxDescFields; d++) {
+        descProps[`D${d + 1}`] = parseMaybeNumber(v.descriptions[d] ?? '');
+      }
+      pointFeatures.push({
+        type: 'Feature',
+        id: `str_pt_${seg.segmentIndex}`,
+        properties: {
+          string_no: stringNoVal,
+          segment_no: seg.segmentIndex,
+          Y_orig: Number(v.y.toFixed(4)),
+          X_orig: Number(v.x.toFixed(4)),
+          Z: Number(v.z.toFixed(3)),
+          ...descProps,
+        },
+        geometry: {
+          type: 'Point',
+          coordinates: [v.x, v.y, v.z],
+        },
+      });
+    } else if (seg.isClosed) {
+      const ring = seg.vertices.map((v) => [v.x, v.y, v.z]);
+      polygonFeatures.push({
+        type: 'Feature',
+        id: `str_poly_${seg.segmentIndex}`,
+        properties: {
+          string_no: stringNoVal,
+          segment_no: seg.segmentIndex,
+          vertex_count: seg.vertices.length,
+          ...buildZStats(seg.vertices),
+          ...buildDescProps(seg.vertices),
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [ring],
+        },
+      });
+    } else {
+      lineFeatures.push({
+        type: 'Feature',
+        id: `str_line_${seg.segmentIndex}`,
+        properties: {
+          string_no: stringNoVal,
+          segment_no: seg.segmentIndex,
+          vertex_count: seg.vertices.length,
+          is_closed: false,
+          ...buildZStats(seg.vertices),
+          ...buildDescProps(seg.vertices),
+        },
+        geometry: {
+          type: 'LineString',
+          coordinates: seg.vertices.map((v) => [v.x, v.y, v.z]),
+        },
+      });
+    }
+  }
+
+  const totalFeatures = polygonFeatures.length + lineFeatures.length + pointFeatures.length;
+  if (totalFeatures === 0) {
+    throw new Error(
+      `No features matched "${geometryMode}" geometry mode. Try switching to Auto-Detect or Points mode.`
+    );
+  }
+
+  const baseName = fileName.replace(/\.[^/.]+$/, '');
+  const results: ParsedLayerOutput[] = [];
+  const activeCategories =
+    (polygonFeatures.length > 0 ? 1 : 0) +
+    (lineFeatures.length > 0 ? 1 : 0) +
+    (pointFeatures.length > 0 ? 1 : 0);
+
+  if (separateByGeometryType && activeCategories > 1) {
+    if (polygonFeatures.length > 0) {
+      const rawColl: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: polygonFeatures };
+      const wgs84 = transformGeoJSON(rawColl, sourceCRS, 'EPSG:4326');
+      results.push({
+        layerData: {
+          name: `${baseName} - Polygons`,
+          originalFileName: fileName,
+          format: 'str',
+          sourceCRS,
+          geojson: wgs84,
+          featureCount: wgs84.features.length,
+          geometryTypes: ['Polygon'],
+          bounds: calculateBounds(wgs84),
+          fields: extractFields(wgs84.features),
+        },
+        category: 'polygon',
+      });
+    }
+
+    if (lineFeatures.length > 0) {
+      const rawColl: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: lineFeatures };
+      const wgs84 = transformGeoJSON(rawColl, sourceCRS, 'EPSG:4326');
+      results.push({
+        layerData: {
+          name: `${baseName} - Polylines`,
+          originalFileName: fileName,
+          format: 'str',
+          sourceCRS,
+          geojson: wgs84,
+          featureCount: wgs84.features.length,
+          geometryTypes: ['LineString'],
+          bounds: calculateBounds(wgs84),
+          fields: extractFields(wgs84.features),
+        },
+        category: 'line',
+      });
+    }
+
+    if (pointFeatures.length > 0) {
+      const rawColl: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: pointFeatures };
+      const wgs84 = transformGeoJSON(rawColl, sourceCRS, 'EPSG:4326');
+      results.push({
+        layerData: {
+          name: `${baseName} - Points`,
+          originalFileName: fileName,
+          format: 'str',
+          sourceCRS,
+          geojson: wgs84,
+          featureCount: wgs84.features.length,
+          geometryTypes: ['Point'],
+          bounds: calculateBounds(wgs84),
+          fields: extractFields(wgs84.features),
+        },
+        category: 'point',
+      });
+    }
+  } else {
+    const allFeatures = [...polygonFeatures, ...lineFeatures, ...pointFeatures];
+    const rawColl: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: allFeatures };
+    const wgs84 = transformGeoJSON(rawColl, sourceCRS, 'EPSG:4326');
+    const category: ParsedLayerOutput['category'] =
+      activeCategories === 1
+        ? polygonFeatures.length > 0
+          ? 'polygon'
+          : lineFeatures.length > 0
+          ? 'line'
+          : 'point'
+        : 'mixed';
+
+    results.push({
+      layerData: {
+        name: baseName,
+        originalFileName: fileName,
+        format: 'str',
+        sourceCRS,
+        geojson: wgs84,
+        featureCount: wgs84.features.length,
+        geometryTypes: detectGeometryTypes(wgs84.features),
+        bounds: calculateBounds(wgs84),
+        fields: extractFields(wgs84.features),
+      },
+      category,
+    });
+  }
+
+  return results;
+}
+
 

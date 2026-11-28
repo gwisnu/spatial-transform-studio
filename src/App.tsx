@@ -194,7 +194,7 @@ export default function App() {
                   <div>
                     <h2 className="text-base font-bold text-slate-100">Ready for Geospatial Ingestion</h2>
                     <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                      Upload CAD DXF, Shapefiles (.zip), KML, or GeoJSON. Automatic coordinate transformations between WGS84, UTM 50S, and Tutupan Local Grid.
+                      Upload CAD DXF, Surpac STR, Shapefiles (.zip), KML, GeoJSON, or CSV. Automatic coordinate transformations between WGS84, UTM 50S, and Tutupan Local Grid.
                     </p>
                   </div>
 
